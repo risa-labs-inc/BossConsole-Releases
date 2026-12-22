@@ -48,7 +48,7 @@ jobs:
       PLUGIN: ${{ inputs.plugin_id }}
       VERSION: ${{ inputs.version }}
       SHA256: ${{ inputs.sha256 }}
-      BRANCH: ${{ github.ref_name }}
+      BRANCH: ${{ github.base_ref || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
 

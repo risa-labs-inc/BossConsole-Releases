@@ -21,7 +21,7 @@ on:
         type: string
         default: './gradlew build -x test'
       boss_plugin_api_version:
-        description: 'Version of boss-plugin-api: "latest", a version like "1.0.36", or "none".'
+        description: 'Version of boss-plugin-api: "latest", a version like "1.0.36", "pinned" for the one in the plugin''s .boss-plugin-api-version, or "none".'
         required: false
         type: string
         default: 'latest'
@@ -122,6 +122,7 @@ jobs:
           API_VERSION: ${{ inputs.boss_plugin_api_version }}
         run: |
           set -euo pipefail
+          [ "$API_VERSION" != "pinned" ] || API_VERSION=$(tr -d '[:space:]' < .boss-plugin-api-version)
           if [ "$API_VERSION" = "latest" ]; then
             API_VERSION=$(gh api repos/risa-labs-inc/boss-plugin-api/releases/latest --jq '.tag_name' | sed 's/^v//')
           fi
