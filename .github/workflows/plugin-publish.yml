@@ -1,0 +1,90 @@
+name: Plugin Publish
+
+# Second half of a release that does not wait for its tests; see plugin-package.yml. Call it with `if: always()` semantics
+# (`!cancelled()` would leave a cancelled run's candidate standing) and tell it whether the tests passed.
+#
+# Safe to rerun: a finished step is recognised and skipped, and published bytes are never replaced.
+
+on:
+  workflow_call:
+    inputs:
+      plugin_id:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      sha256:
+        description: 'The packaged jar. Anything else is refused.'
+        required: true
+        type: string
+      tests:
+        description: 'The result of the caller''s tests: success publishes; failure, cancelled and skipped withdraw.'
+        required: true
+        type: string
+      rehearsal:
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      BOSS_STORE_PLUGIN_PUBLISH_KEY:
+        required: false
+      RELEASE_HOOK_URL:
+        required: false
+      RELEASE_HOOK_SECRET:
+        required: false
+
+jobs:
+  publish:
+    name: ${{ inputs.tests == 'success' && 'publish' || 'withdraw' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REHEARSAL: ${{ inputs.rehearsal }}
+      BOSS_STORE_PLUGIN_PUBLISH_KEY: ${{ secrets.BOSS_STORE_PLUGIN_PUBLISH_KEY || 'rehearsal' }}
+      RELEASE_HOOK_URL: ${{ secrets.RELEASE_HOOK_URL }}
+      RELEASE_HOOK_SECRET: ${{ secrets.RELEASE_HOOK_SECRET }}
+      PLUGIN: ${{ inputs.plugin_id }}
+      VERSION: ${{ inputs.version }}
+      SHA256: ${{ inputs.sha256 }}
+      BRANCH: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the release script
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .plugin-release
+          sparse-checkout: scripts/plugin-release
+
+      - name: Start a rehearsal store
+        if: inputs.rehearsal
+        run: |
+          nohup python3 .plugin-release/scripts/plugin-release/fake_store.py "$RUNNER_TEMP/store-url" >/dev/null 2>&1 &
+          for _ in $(seq 50); do [ -s "$RUNNER_TEMP/store-url" ] && break; sleep 0.1; done
+          URL=$(cat "$RUNNER_TEMP/store-url")
+          { echo "STORE_URL=$URL"; echo "RELEASE_HOOK_URL=$URL/hook"; echo "RELEASE_HOOK_SECRET=rehearsal-rehearsal-rehearsal"; } >> "$GITHUB_ENV"
+
+      - name: Withdraw the candidate
+        if: inputs.tests != 'success'
+        env:
+          REASON: ${{ inputs.tests == 'failure' && 'tests_failed' || 'cancelled' }}
+        run: |
+          python3 .plugin-release/scripts/plugin-release/release.py withdraw \
+            --plugin "$PLUGIN" --version "$VERSION" --sha256 "$SHA256" --reason "$REASON"
+
+      - name: Get the packaged jar
+        if: inputs.tests == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: plugin-jar
+          path: packaged
+
+      - name: Publish
+        if: inputs.tests == 'success'
+        run: |
+          python3 .plugin-release/scripts/plugin-release/release.py publish \
+            --jar-dir packaged --version "$VERSION" --sha256 "$SHA256" --branch "$BRANCH"

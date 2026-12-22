@@ -1,0 +1,157 @@
+name: Plugin Package
+
+# First half of a release that does not wait for its tests. The caller runs this beside its test jobs:
+#
+#   package: uses plugin-package.yml   builds the jar with the next version and uploads it to the store as a candidate
+#   tests:   the caller's own jobs
+#   publish: uses plugin-publish.yml   needs both; publishes those bytes when the tests passed, withdraws them when not
+#
+# Nothing is committed, tagged or published here. scripts/plugin-release/release.py has the rules.
+
+on:
+  workflow_call:
+    inputs:
+      plugin_id:
+        description: 'The id in the plugin manifest.'
+        required: true
+        type: string
+      build_command:
+        description: 'Builds the plugin jar into build/libs, without tests: the caller runs those beside this.'
+        required: false
+        type: string
+        default: './gradlew build -x test'
+      boss_plugin_api_version:
+        description: 'Version of boss-plugin-api: "latest", a version like "1.0.36", or "none".'
+        required: false
+        type: string
+        default: 'latest'
+      version_increment:
+        description: 'patch, minor or major.'
+        required: false
+        type: string
+        default: 'patch'
+      rehearsal:
+        description: 'Use an in-memory store and change nothing. For trying a change to the release itself in a PR.'
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      BOSS_STORE_PLUGIN_PUBLISH_KEY:
+        required: false
+      RELEASE_HOOK_URL:
+        description: 'The provisioner''s /releases/hook. Without it and the secret, no release events are sent.'
+        required: false
+      RELEASE_HOOK_SECRET:
+        required: false
+    outputs:
+      skip:
+        description: 'true when nothing in the push reaches the plugin.'
+        value: ${{ jobs.package.outputs.skip }}
+      version:
+        value: ${{ jobs.package.outputs.version }}
+      sha256:
+        value: ${{ jobs.package.outputs.sha256 }}
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+      version: ${{ steps.plan.outputs.version }}
+      sha256: ${{ steps.candidate.outputs.sha256 }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REHEARSAL: ${{ inputs.rehearsal }}
+      BOSS_STORE_PLUGIN_PUBLISH_KEY: ${{ secrets.BOSS_STORE_PLUGIN_PUBLISH_KEY || 'rehearsal' }}
+      RELEASE_HOOK_URL: ${{ secrets.RELEASE_HOOK_URL }}
+      RELEASE_HOOK_SECRET: ${{ secrets.RELEASE_HOOK_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The push's first commit, to see what changed; blobs are fetched when they are needed.
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Get the release script
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .plugin-release
+          sparse-checkout: scripts/plugin-release
+
+      # Outside the checkout: a build may pack every file it finds there.
+      - run: mv .plugin-release "$RUNNER_TEMP/plugin-release"
+
+      - name: Start a rehearsal store
+        if: inputs.rehearsal
+        run: |
+          nohup python3 "$RUNNER_TEMP/plugin-release/scripts/plugin-release/fake_store.py" "$RUNNER_TEMP/store-url" >/dev/null 2>&1 &
+          for _ in $(seq 50); do [ -s "$RUNNER_TEMP/store-url" ] && break; sleep 0.1; done
+          URL=$(cat "$RUNNER_TEMP/store-url")
+          { echo "STORE_URL=$URL"; echo "RELEASE_HOOK_URL=$URL/hook"; echo "RELEASE_HOOK_SECRET=rehearsal-rehearsal-rehearsal"; } >> "$GITHUB_ENV"
+
+      - name: Choose the version
+        id: plan
+        env:
+          PLUGIN: ${{ inputs.plugin_id }}
+          INCREMENT: ${{ inputs.version_increment }}
+          BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
+        run: |
+          python3 "$RUNNER_TEMP/plugin-release/scripts/plugin-release/release.py" plan \
+            --plugin "$PLUGIN" --increment "$INCREMENT" --before "$BEFORE"
+
+      - name: Set up JDK 17
+        if: steps.plan.outputs.skip == 'false' && steps.plan.outputs.built == 'false'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        if: steps.plan.outputs.skip == 'false' && steps.plan.outputs.built == 'false'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          # Reads what the test jobs saved: dependencies and the wrapper, never this project's own classes.
+          cache-read-only: true
+
+      - name: Download boss-plugin-api
+        if: steps.plan.outputs.skip == 'false' && steps.plan.outputs.built == 'false' && inputs.boss_plugin_api_version != 'none'
+        env:
+          API_VERSION: ${{ inputs.boss_plugin_api_version }}
+        run: |
+          set -euo pipefail
+          if [ "$API_VERSION" = "latest" ]; then
+            API_VERSION=$(gh api repos/risa-labs-inc/boss-plugin-api/releases/latest --jq '.tag_name' | sed 's/^v//')
+          fi
+          mkdir -p build/downloaded-deps
+          gh release download "v${API_VERSION}" --repo risa-labs-inc/boss-plugin-api \
+            --pattern "boss-plugin-api-${API_VERSION}.jar" --output build/downloaded-deps/boss-plugin-api.jar
+
+      - name: Build the jar
+        if: steps.plan.outputs.skip == 'false' && steps.plan.outputs.built == 'false'
+        env:
+          CI: 'true'
+          BUILD_COMMAND: ${{ inputs.build_command }}
+        run: bash -euo pipefail -c "$BUILD_COMMAND"
+
+      - name: Upload it to the store as a candidate
+        id: candidate
+        if: steps.plan.outputs.skip == 'false'
+        env:
+          PLUGIN: ${{ inputs.plugin_id }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: python3 "$RUNNER_TEMP/plugin-release/scripts/plugin-release/release.py" candidate --plugin "$PLUGIN" --version "$VERSION"
+
+      # The publish job releases this file, so what was packaged is what ships.
+      - name: Keep the jar for the publish job
+        if: steps.plan.outputs.skip == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-jar
+          path: build/libs/*.jar
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
