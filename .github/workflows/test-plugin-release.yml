@@ -1,0 +1,19 @@
+name: Test plugin release
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/plugin-release/**'
+      - '.github/workflows/plugin-*.yml'
+      - '.github/workflows/test-plugin-release.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -v -s scripts/plugin-release
